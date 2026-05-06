@@ -4,15 +4,14 @@
   "description": "",
   "main": "src/runner.js",
   "scripts": {
-    "test": "node cli.js run",
-    "test:update": "node cli.js update",
-    "test:list": "node cli.js list",
-    "cross": "node cross.js"
+    "start": "node server.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
     "chalk": "^4.1.2",
     "commander": "^14.0.3",
     "form-data": "^4.0.5",
@@ -23,7 +22,5 @@
     "pngjs": "^7.0.0",
     "sharp": "^0.34.5"
   },
-  "bin": {
-    "visual-regress": "./cli.js"
-  }
+
 }

@@ -1,13 +1,19 @@
 const path = require("path");
-const chalk = require("chalk");
-
 const { Capturer } = require("./capturer");
-const { createRun, uploadSnapshot } = require("./api"); // ✅ NEW
+const { compareImages } = require("./differ");
+const { BaselineManager } = require("./baseline-manager");
+const { generateReport } = require("./reporter");
+const fs = require("fs-extra");
 
 class Runner {
   constructor(config = {}) {
     this.config = {
+      baselineDir: config.baselineDir || "./baselines",
       snapshotDir: config.snapshotDir || "./snapshots",
+      diffDir: config.diffDir || "./diffs",
+      reportDir: config.reportDir || "./reports",
+      threshold: config.threshold ?? 0.1,
+      failThreshold: config.failThreshold ?? 0.01,
       viewports: config.viewports || [
         { name: "desktop", width: 1280, height: 720 },
         { name: "mobile", width: 390, height: 844 },
@@ -19,22 +25,21 @@ class Runner {
       outputDir: this.config.snapshotDir,
       viewports: this.config.viewports,
     });
+
+    this.baseline = new BaselineManager(this.config.baselineDir);
   }
 
-  async run() {
+  async run({ updateBaselines = false } = {}) {
     const startTime = Date.now();
+    const results = [];
 
-    console.log(chalk.bold.cyan("\n🔍 Visual Regression SaaS Runner\n"));
-
-    // ✅ 1. Create Run on Server
-    const { runId } = await createRun();
-    console.log(chalk.gray(`🆔 Run ID: ${runId}\n`));
+    await fs.ensureDir(this.config.snapshotDir);
+    await fs.ensureDir(this.config.diffDir);
 
     let useBrowser = true;
     try {
       await this.capturer.init();
-    } catch (err) {
-      console.warn(chalk.yellow("⚠ Browser unavailable\n"));
+    } catch {
       useBrowser = false;
     }
 
@@ -45,15 +50,9 @@ class Runner {
         : this.config.viewports;
 
       for (const vp of activeViewports) {
-        const label = `${test.name} [${vp.name}]`;
-        process.stdout.write(`  ${chalk.gray("○")} ${label} … `);
+        const snapshotPath = path.join(this.config.snapshotDir, `${test.name}_${vp.name}.png`);
+        const diffPath = path.join(this.config.diffDir, `${test.name}_${vp.name}_diff.png`);
 
-        const snapshotPath = path.join(
-          this.config.snapshotDir,
-          `${test.name}_${vp.name}.png`
-        );
-
-        // ✅ 2. Capture Screenshot
         if (useBrowser) {
           try {
             await this.capturer.capture(test.name, test.url, {
@@ -62,31 +61,34 @@ class Runner {
               waitMs: test.waitMs,
             });
           } catch (err) {
-            process.stdout.write(chalk.red("CAPTURE ERROR\n"));
-            console.error("👉 Capture failed:", err.message);
+            results.push({ name: test.name, viewport: vp.name, error: err.message, passed: false });
             continue;
           }
         }
 
-        // ✅ 3. Upload to SaaS Backend
-        try {
-          const result = await uploadSnapshot(snapshotPath, {
-            runId,
-            name: test.name,
-            viewport: vp.name,
-          });
+        if (updateBaselines) {
+          await this.baseline.save(test.name, vp.name, snapshotPath);
+          results.push({ name: test.name, viewport: vp.name, passed: true, baselineUpdated: true });
+          continue;
+        }
 
-          if (result.passed) {
-            process.stdout.write(
-              chalk.green(`PASS (${(result.diffPercent * 100).toFixed(2)}%)\n`)
-            );
-          } else {
-            process.stdout.write(
-              chalk.red(`FAIL (${(result.diffPercent * 100).toFixed(2)}%)\n`)
-            );
-          }
+        if (!this.baseline.exists(test.name, vp.name)) {
+          await this.baseline.save(test.name, vp.name, snapshotPath);
+          results.push({ name: test.name, viewport: vp.name, passed: true, newBaseline: true,
+            snapshotPath, baselinePath: this.baseline.baselinePath(test.name, vp.name) });
+          continue;
+        }
+
+        try {
+          const result = await compareImages(
+            this.baseline.baselinePath(test.name, vp.name),
+            snapshotPath,
+            diffPath,
+            { threshold: this.config.threshold, failThreshold: this.config.failThreshold }
+          );
+          results.push({ ...result, name: test.name, viewport: vp.name, url: test.url });
         } catch (err) {
-          process.stdout.write(chalk.red("UPLOAD ERROR\n"));
+          results.push({ name: test.name, viewport: vp.name, error: err.message, passed: false });
         }
       }
     }
@@ -94,16 +96,15 @@ class Runner {
     if (useBrowser) await this.capturer.close();
 
     const duration = ((Date.now() - startTime) / 1000).toFixed(2);
+    const reportPath = await generateReport(results, this.config.reportDir, { duration });
 
-    console.log(
-      `\n${chalk.green("✔ Done")} ${chalk.gray(`(${duration}s)`)}`
-    );
-
-    console.log(
-      chalk.cyan(`\n🌐 View results: http://localhost:3000/run/${runId}\n`)
-    );
-
-    return { runId };
+    return {
+      duration,
+      passed: results.filter((r) => r.passed).length,
+      failed: results.filter((r) => !r.passed).length,
+      results,
+      reportPath,
+    };
   }
 }
 
